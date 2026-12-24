@@ -1,0 +1,296 @@
+net {
+    bind_addr "127.0.0.1"
+    bind_port (u16)7639
+
+    // maximum amount of connections that can be active at any given time
+    max_connections (u32)128
+
+    // maximum amount of connections a single IP can have
+    max_connections_per_ip (u32)16
+
+    // amount of connections that wait in a connection queue to wait for room
+    connection_backlog (u32)1024
+
+    // amount of time that a connection can go without showing activity before being disconnected
+    idle_timeout "5m"
+
+    // amount of time after which a connection is forcibly shutdown while waiting for a read operation
+    read_timeout "30s"
+
+    // amount of time after which a connection is forcibly shutdown while waiting for a write operation
+    write_timeout "30s"
+
+    // amount of time after which a connection is forcibly shutdown during handshaking
+    handshake_timeout "10s"
+
+    // maximum amount of bytes in a single request (including pipelined)
+    max_requests_size "32MiB"
+
+    // maximum amount of bytes in a single response (including pipelined)
+    max_response_size "256MiB"
+
+    tcp {
+        // enables the NO_DELAY flag for the TCP socket
+        nodelay #true
+
+        // enables server-side KEEPALIVE for connected clients
+        keepalive #true
+
+        // how long a connection must be idle before sending the first probe
+        keepalive_time "60s"
+
+        // how long to wait between unanswered probes
+        keepalive_interval "10s"
+
+        // how many unanswered probes to tolerate before dropping the connection
+        keepalive_retries (u32)3
+
+        // amount of bytes that the network receiver buffer will have
+        recv_buffer_size "1MiB"
+
+        // amount of bytes that the network write buffer will have
+        send_buffer_size "1MiB"
+    }
+
+    tls {
+        // when missing defaults to false
+        enabled #true
+
+        // when missing requires the var KIRI_NET_TLS_CA to be defined
+        ca "data/certs/ca.pem"
+
+        // when missing requires the var KIRI_NET_TLS_CERT to be defined
+        cert "data/certs/server.pem"
+
+        // when missing requires the var KIRI_NET_TLS_KEY to be defined
+        key "data/certs/server-key.pem"
+
+        // when missing defaults to false
+        require_client_auth #true
+    }
+}
+
+storage {
+    // number of independent shards, must be a power of two
+    // recommended: 4 per physical core
+    shards (u32)8
+
+    // maximum amount of memory available per independent shard
+    // total storage budget = shards * memory_per_shard
+    memory_per_shard "128MiB"
+
+    // maximum size of a single key
+    max_key_size "64KiB"
+
+    // maximum size of a single value
+    max_value_size "16MiB"
+
+    // expected number of entries for preallocation across all shards
+    initial_capacity (u64)65536
+
+    eviction {
+        // eviction policy to use when a shard reaches its memory limit
+        //
+        // options:
+        //   none: reject writes that require additional memory
+        //   lru: evict least recently used entries
+        //   lfu: evict least frequently used entries
+        //   random: evict randomly selected entries
+        //   ttl: evict entries closest to expiration
+        //   fifo: evict oldest inserted entries
+        //   clock: approximate LRU with lower bookkeeping overhead
+        policy "none"
+
+        // whether entries without expiration are eligible for eviction
+        // ignored when policy=ttl
+        include_persistent #true
+
+        // number of candidates sampled during approximate eviction
+        // higher values improve accuracy at the cost of CPU time
+        sample_size (u32)8
+
+        // percentage of memory_per_shard to reclaim down to
+        // must be between 1 and 100
+        target_memory_ratio (u8)95
+
+        // how frequently LFU frequency counters decay
+        // only applicable when policy=lfu
+        lfu_decay_interval "1m"
+
+        // maximum amount of time spent evicting entries per attempt
+        // writes are rejected if insufficient memory is reclaimed
+        time_budget "5ms"
+    }
+
+    expiration {
+        // default lifetime of newly inserted entries, 0 for no expiration
+        default_ttl "0s"
+
+        // maximum lifetime allowed for an entry, 0 for unlimited
+        max_ttl "0s"
+
+        // whether expired entries are actively collected in the background
+        // expired entries are always checked when accessed
+        active #true
+
+        // how frequently expired entries are actively collected
+        sweep_interval "1s"
+
+        // maximum number of entries inspected per shard per sweep
+        sweep_size (u32)1024
+
+        // maximum amount of time spent collecting expired entries per shard
+        // prevents large expiration batches from blocking other operations
+        time_budget "5ms"
+    }
+
+    memory {
+        // whether large entries are deallocated in the background
+        lazy_free #true
+
+        // minimum size of an entry eligible for background deallocation
+        lazy_free_threshold "64KiB"
+
+        // maximum amount of memory awaiting background deallocation
+        // additional entries are deallocated synchronously
+        max_pending_free "64MiB"
+
+        // whether to reclaim unused hash table capacity in the background
+        auto_shrink #true
+
+        // how frequently unused capacity is evaluated for reclamation
+        shrink_interval "5m"
+
+        // percentage of occupied capacity below which shrinking is attempted
+        shrink_threshold (u8)25
+    }
+
+    persistence {
+        // whether to enable disk persistence
+        enabled #false
+
+        // default path for database files
+        path "data/db"
+
+        // minimum amount of free disk space required for persistence
+        min_free_space "1GiB"
+
+        // whether to reject new writes when persistence fails
+        stop_writes_on_error #true
+
+        // whether to restore persisted data during startup
+        load_on_startup #true
+
+        snapshot {
+            // whether to enable periodic snapshots
+            enabled #true
+
+            // how frequently a snapshot is attempted
+            interval "15m"
+
+            // minimum number of changes required to create a snapshot
+            min_changes (u64)1000
+
+            // whether to create a final snapshot during graceful shutdown
+            on_shutdown #true
+
+            // maximum number of previous snapshots to retain
+            // 0 retains only the latest successful snapshot
+            retention (u32)2
+
+            // compression algorithm used for snapshot files
+            // options: none, lz4, zstd
+            compression "lz4"
+
+            // compression level used when compression=zstd
+            compression_level (u8)3
+
+            // whether to verify snapshot checksums during restoration
+            verify_checksum #true
+        }
+
+        aof {
+            // whether to enable the Append-Only File
+            enabled #false
+
+            // controls when pending writes are synchronized to disk
+            //
+            // options:
+            //   always: synchronize before acknowledging writes
+            //   periodic: synchronize at a fixed interval
+            sync_policy "periodic"
+
+            // how frequently pending writes are synchronized to disk
+            // only applicable when sync_policy=periodic
+            sync_interval "1s"
+
+            // maximum amount of buffered data before flushing to the OS
+            buffer_size "4MiB"
+
+            // whether to automatically rewrite the AOF
+            auto_rewrite #true
+
+            // minimum file size required to trigger an automatic rewrite
+            rewrite_min_size "64MiB"
+
+            // percentage of growth since the previous rewrite required
+            // to trigger a new rewrite, 100 means the file has doubled
+            rewrite_growth_ratio (u32)100
+
+            // whether to synchronize pending writes during graceful shutdown
+            sync_on_shutdown #true
+        }
+    }
+
+    vector {
+        // maximum number of dimensions allowed in a single vector
+        max_dimensions (u32)65536
+
+        // maximum number of results returned by a similarity search
+        max_results (u32)1000
+
+        // maximum number of concurrent similarity searches
+        // 0 for automatic selection based on available CPU threads
+        max_concurrent_searches (u32)0
+
+        // maximum amount of time allowed for a similarity search
+        search_timeout "5s"
+
+        // default index algorithm
+        // options: flat, hnsw
+        default_algorithm "flat"
+
+        // default similarity metric
+        // options: cosine, euclidean, dot
+        default_metric "cosine"
+
+        // default numerical representation of vector components
+        // options: f16, f32, f64
+        default_dtype "f32"
+
+        flat {
+            // minimum number of vectors required to parallelize a search
+            parallel_threshold (u32)10000
+
+            // number of vectors processed per batch
+            batch_size (u32)256
+        }
+
+        hnsw {
+            // connectivity parameter controlling graph density
+            // higher values improve recall at the cost of memory
+            m (u32)16
+
+            // size of the candidate list used during index construction
+            // higher values improve index quality at the cost of insertion time
+            ef_construction (u32)200
+
+            // default size of the candidate list used during searches
+            // higher values improve recall at the cost of search latency
+            ef_search (u32)64
+
+            // percentage of deleted nodes that triggers an index rebuild
+            rebuild_threshold (u8)20
+        }
+    }
+}

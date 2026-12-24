@@ -1,0 +1,52 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.100.1"
+license = "Unlicense"
+repository = "https://github.com/KiriDB/KiriDB"
+
+[workspace.dependencies]
+# async
+tokio = { version = "1.55.0", features = ["full"] }
+tokio-util = { version = "0.7.20", features = ["full"] }
+tokio-stream = { version = "0.1.19", features = ["full"] }
+
+# sync
+crossfire = { version = "3.1.24", features = ["tokio"] }
+
+# serialization
+serde = { version = "1.0.230", features = ["derive"] }
+kdl = { version = "6.7.1", features = ["serde"] }
+
+# encoded
+bytesize = { version = "2.9.0", features = ["serde"] }
+humantime = { version = "2.4.0" }
+humantime-serde = { version = "1.1.1" }
+
+# data
+bytes = { version = "1.12.2" }
+memmap2 = { version = "0.9.12" }
+zerocopy = { version = "0.8.66" }
+
+# security
+rustls = { version = "0.24.0-dev.4", features = ["webpki"] }
+rustls-aws-lc-rs = { version = "0.24.0-dev.4" }
+rustls-pki-types = { version = "1.16.0" }
+
+# util
+rand = { version = "0.10.5" }
+
+# compute
+ahash = { version = "0.8.17" }
+wide = { version = "1.8.0" }
+
+# logging
+tracing = { version = "0.1.45" }
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+
+# error handling
+thiserror = { version = "2.0.24" }
+color-eyre = { version = "0.6.5" }
