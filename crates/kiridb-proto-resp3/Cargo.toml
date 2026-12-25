@@ -1,0 +1,10 @@
+[package]
+name = "kiridb-proto-resp3"
+version = "0.1.0"
+description = "RESP3 command parser for KiriDB compatibility mode"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
