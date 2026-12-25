@@ -1,1 +1,311 @@
 mod backend;
+mod error;
+
+use backend::{Backend, Block, Mask, Scalar};
+pub use error::ScanError;
+use std::ops::Range;
+
+/// Scans one append-only receive buffer, returning absolute byte ranges without CRLF.
+///
+/// Pass the same buffer on each call. Appending bytes (even if the allocation moves) is fine. Start
+/// a new scanner if you remove a prefix or replace existing bytes, since the scanner caches offsets
+/// and matches from earlier calls.
+///
+/// Both operations return `Ok(None)` when more bytes are needed. Append more input and retry the
+/// same operation.
+///
+/// Only a complete field advances [`Self::position`].
+///
+/// ```
+/// use kiridb_proto_resp3::Scanner;
+///
+/// let input = b"*2\r\n$3\r\nGET\r\n$4\r\na\r\nb\r\n";
+/// let mut scanner = Scanner::new();
+/// assert_eq!(scanner.next_line(input)?, Some(0..2)); // *2
+/// assert_eq!(scanner.next_line(input)?, Some(4..6)); // $3
+///
+/// let command = scanner.take_bulk(input, 3)?.unwrap();
+/// assert_eq!(scanner.next_line(input)?, Some(13..15)); // $4
+///
+/// let key = scanner.take_bulk(input, 4)?.unwrap();
+/// assert_eq!(&input[command], b"GET");
+/// assert_eq!(&input[key], b"a\r\nb");
+/// assert_eq!(scanner.position(), input.len());
+///
+/// # Ok::<(), kiridb_proto_resp3::ScanError>(())
+/// ```
+pub struct Scanner {
+    /// Start of the next unconsumed field, even during an incomplete line.
+    cursor: usize,
+
+    /// Caches CR and LF positions so successive line reads can reuse the same block.
+    candidates: Candidates<Scalar>,
+}
+
+impl Scanner {
+    /// Starts scanning at byte zero.
+    pub fn new() -> Self {
+        Self {
+            cursor: 0,
+            candidates: Candidates::new(Scalar),
+        }
+    }
+
+    /// Number of bytes consumed, including validated terminators.
+    pub fn position(&self) -> usize {
+        self.cursor
+    }
+
+    /// Reads one line, including its type prefix and excluding the trailing CRLF.
+    ///
+    /// A bare LF or a CR followed by anything other than LF is an error.
+    pub fn next_line(&mut self, input: &[u8]) -> Result<Option<Range<usize>>, ScanError> {
+        let Some(end) = self.candidates.first_from(input, self.cursor) else {
+            return Ok(None);
+        };
+        self.finish(input, end)
+    }
+
+    /// Reads exactly `len` payload bytes followed by CRLF. Call this after decoding the bulk length
+    /// header. Payload bytes may contain arbitrary CR and LF bytes.
+    pub fn take_bulk(
+        &mut self,
+        input: &[u8],
+        len: usize,
+    ) -> Result<Option<Range<usize>>, ScanError> {
+        let end = self
+            .cursor
+            .checked_add(len)
+            .ok_or(ScanError::LengthOverflow)?;
+        self.finish(input, end)
+    }
+
+    /// Validate against the original buffer so CR and LF can straddle two blocks.
+    fn finish(&mut self, input: &[u8], end: usize) -> Result<Option<Range<usize>>, ScanError> {
+        let next = end.checked_add(2).ok_or(ScanError::LengthOverflow)?;
+        match input.get(end..) {
+            Some([b'\r', b'\n', ..]) => {
+                let range = self.cursor..end;
+                self.cursor = next;
+                Ok(Some(range))
+            }
+            // The payload, the entire trailer, or just the LF is still missing.
+            None | Some([] | [b'\r']) => Ok(None),
+            Some([b'\r', ..]) => Err(ScanError::InvalidTerminator { offset: end + 1 }),
+            Some(_) => Err(ScanError::InvalidTerminator { offset: end }),
+        }
+    }
+}
+
+impl Default for Scanner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A forward-only search for the next CR or LF, specialized for each backend.
+struct Candidates<B: Backend> {
+    /// Classifies new input blocks when the cached mask runs out of matches.
+    backend: B,
+
+    /// Absolute offset corresponding to bit (or lane) zero of the cached block.
+    base: usize,
+
+    /// Cached block length and remaining matches, with offsets relative to `base`.
+    block: Block<B::Mask>,
+}
+
+impl<B: Backend> Candidates<B> {
+    fn new(backend: B) -> Self {
+        // An empty block starts exhausted, so the first lookup uses the normal refill path.
+        let block = backend.classify(&[]);
+        Self {
+            backend,
+            base: 0,
+            block,
+        }
+    }
+
+    fn first_from(&mut self, input: &[u8], cursor: usize) -> Option<usize> {
+        // Drop consumed delimiters and any matches inside a skipped payload.
+        //
+        // A long, unfinished line can leave the cursor behind the cached block.
+        self.block
+            .mask
+            .discard_before(cursor.saturating_sub(self.base));
+
+        loop {
+            if let Some(relative) = self.block.mask.first() {
+                return Some(self.base + relative);
+            }
+
+            // Resume at the end of the classified prefix, or jump directly past a bulk payload if
+            // the caller has advanced farther than the cache.
+            let next = (self.base + self.block.len).max(cursor);
+            if next >= input.len() {
+                return None;
+            }
+
+            self.base = next;
+            self.block = self.backend.classify(&input[next..]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Backend, Block, Candidates, Scalar, ScanError, Scanner};
+    use std::cell::Cell;
+    use std::num::NonZeroUsize;
+
+    #[test]
+    fn returns_absolute_ranges_for_empty_and_multiblock_lines() {
+        let input = b"\r\n+0123456789abcdef\r\n:42\r\n";
+        let mut scanner = Scanner::new();
+
+        assert_eq!(scanner.next_line(input), Ok(Some(0..0)));
+        assert_eq!(scanner.next_line(input), Ok(Some(2..19)));
+        assert_eq!(scanner.next_line(input), Ok(Some(21..24)));
+        assert_eq!(scanner.next_line(input), Ok(None));
+        assert_eq!(scanner.position(), input.len());
+    }
+
+    #[test]
+    fn resumes_a_line_at_every_input_split_including_between_cr_and_lf() {
+        // The CR is the last byte of the second scalar block.
+        let input = b"+0123456789abcd\r\n+OK\r\n";
+        for split in 0..=16 {
+            let mut scanner = Scanner::new();
+            assert_eq!(scanner.next_line(&input[..split]), Ok(None));
+            assert_eq!(scanner.position(), 0);
+            assert_eq!(scanner.next_line(input), Ok(Some(0..15)));
+            assert_eq!(scanner.next_line(input), Ok(Some(17..20)));
+        }
+    }
+
+    #[test]
+    fn rejects_the_first_malformed_terminator_without_consuming_the_line() {
+        for (input, offset) in [(b"+x\r\na\nX\r\n", 5), (b"+x\r\na\rX\r\n", 6)] {
+            let mut scanner = Scanner::new();
+            assert_eq!(scanner.next_line(input), Ok(Some(0..2)));
+            assert_eq!(
+                scanner.next_line(input),
+                Err(ScanError::InvalidTerminator { offset })
+            );
+            assert_eq!(scanner.position(), 4);
+        }
+    }
+
+    #[test]
+    fn preserves_binary_arguments_and_the_next_pipelined_command() {
+        let input = b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$4\r\n\0\r\n\xff\r\n*1\r\n$4\r\nPING\r\n";
+        let mut scanner = Scanner::new();
+
+        assert_eq!(scanner.next_line(input), Ok(Some(0..2)));
+
+        for (header, payload) in [(4..6, 8..11), (13..15, 17..18), (20..22, 24..28)] {
+            assert_eq!(scanner.next_line(input), Ok(Some(header)));
+            assert_eq!(scanner.take_bulk(input, payload.len()), Ok(Some(payload)));
+        }
+
+        assert_eq!(scanner.position(), 30);
+        assert_eq!(scanner.next_line(input), Ok(Some(30..32)));
+        assert_eq!(scanner.next_line(input), Ok(Some(34..36)));
+        assert_eq!(scanner.take_bulk(input, 4), Ok(Some(38..42)));
+        assert_eq!(scanner.position(), input.len());
+    }
+
+    #[test]
+    fn skips_cached_payload_matches_and_accepts_empty_bulk_strings() {
+        let input = b"$2\r\n\r\n\r\n$0\r\n\r\n+ok\r\n";
+        let mut scanner = Scanner::new();
+
+        assert_eq!(scanner.next_line(input), Ok(Some(0..2)));
+        assert_eq!(scanner.take_bulk(input, 2), Ok(Some(4..6)));
+        assert_eq!(scanner.next_line(input), Ok(Some(8..10)));
+        assert_eq!(scanner.take_bulk(input, 0), Ok(Some(12..12)));
+        assert_eq!(scanner.next_line(input), Ok(Some(14..17)));
+    }
+
+    #[test]
+    fn bulk_waits_for_both_payload_and_terminator() {
+        let input = b"$3\r\nabc\r\n";
+        let mut scanner = Scanner::new();
+        assert_eq!(scanner.next_line(&input[..4]), Ok(Some(0..2)));
+
+        for end in 4..input.len() {
+            assert_eq!(scanner.take_bulk(&input[..end], 3), Ok(None));
+            assert_eq!(scanner.position(), 4);
+        }
+
+        assert_eq!(scanner.take_bulk(input, 3), Ok(Some(4..7)));
+    }
+
+    #[test]
+    fn bulk_rejects_invalid_trailers_and_overflow() {
+        for (input, offset) in [(&b"abc!"[..], 3), (&b"abc\r!"[..], 4)] {
+            let mut scanner = Scanner::new();
+            assert_eq!(
+                scanner.take_bulk(input, 3),
+                Err(ScanError::InvalidTerminator { offset })
+            );
+            assert_eq!(scanner.position(), 0);
+        }
+
+        let mut scanner = Scanner::new();
+        let input = b"$3\r\n";
+        assert_eq!(scanner.next_line(input), Ok(Some(0..2)));
+
+        // Overflow either the payload end or the two bytes following it.
+        for len in [usize::MAX, usize::MAX - 4] {
+            assert_eq!(
+                scanner.take_bulk(input, len),
+                Err(ScanError::LengthOverflow)
+            );
+            assert_eq!(scanner.position(), 4);
+        }
+    }
+
+    /// Count actual classifications to catch redundant work that offset tests can't see.
+    struct CountingScalar(Cell<usize>);
+
+    impl Backend for CountingScalar {
+        type Mask = <Scalar as Backend>::Mask;
+
+        fn classify(&self, input: &[u8]) -> Block<Self::Mask> {
+            let block = Scalar.classify(input);
+            self.0.set(self.0.get() + block.len);
+
+            block
+        }
+
+        fn width(&self) -> NonZeroUsize {
+            Scalar.width()
+        }
+    }
+
+    #[test]
+    fn reuses_a_block_and_jumps_over_unclassified_payload_bytes() {
+        let input = b"*1\r\n$9\r\n123456789\r\n+OK\r\n";
+        let mut candidates = Candidates::new(CountingScalar(Cell::new(0)));
+        assert_eq!(candidates.first_from(input, 0), Some(2));
+        assert_eq!(candidates.first_from(input, 4), Some(6));
+        assert_eq!(candidates.backend.0.get(), 8);
+
+        assert_eq!(candidates.first_from(input, 19), Some(22));
+        assert_eq!(candidates.backend.0.get(), 8 + 5);
+    }
+
+    #[test]
+    fn growing_an_unfinished_line_classifies_each_byte_once() {
+        let input = b"+a line split across many reads\r";
+        let mut candidates = Candidates::new(CountingScalar(Cell::new(0)));
+
+        for end in 0..input.len() {
+            assert_eq!(candidates.first_from(&input[..end], 0), None);
+        }
+
+        assert_eq!(candidates.first_from(input, 0), Some(input.len() - 1));
+        assert_eq!(candidates.backend.0.get(), input.len());
+    }
+}
