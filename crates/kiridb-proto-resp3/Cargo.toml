@@ -7,4 +7,17 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
-[dependencies]
+[[bench]]
+name = "scanner"
+harness = false
+required-features = ["bench-internals"]
+
+[features]
+bench-internals = []
+
+[dev-dependencies]
+# compute
+memchr = { workspace = true }
+
+# benchmarking
+criterion = { workspace = true }

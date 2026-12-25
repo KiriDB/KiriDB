@@ -1,5 +1,8 @@
 mod backend;
 mod error;
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
+pub mod bench_support;
 
 pub use error::ScanError;
 
