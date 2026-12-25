@@ -5,6 +5,7 @@ mod portable;
 pub(in crate::scanner) use block::Block;
 pub(in crate::scanner) use mask::Mask;
 pub(in crate::scanner) use portable::scalar::Scalar;
+pub(in crate::scanner) use portable::swar::Swar;
 
 use std::num::NonZeroUsize;
 

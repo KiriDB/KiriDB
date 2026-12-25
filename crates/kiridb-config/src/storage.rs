@@ -123,10 +123,10 @@ impl FromStr for VectorAlgorithm {
 pub enum VectorMetric {
     /// Rank higher cosine similarity first, comparing vector direction.
     Cosine,
-    
+
     /// Rank shorter Euclidean distances first.
     Euclidean,
-    
+
     /// Rank larger dot products first, taking both direction and magnitude into account.
     Dot,
 }

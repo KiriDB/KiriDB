@@ -1,8 +1,9 @@
 mod backend;
 mod error;
 
-use backend::{Backend, Block, Mask, Scalar};
 pub use error::ScanError;
+
+use backend::{Backend, Block, Mask, Scalar};
 use std::ops::Range;
 
 /// Scans one append-only receive buffer, returning absolute byte ranges without CRLF.

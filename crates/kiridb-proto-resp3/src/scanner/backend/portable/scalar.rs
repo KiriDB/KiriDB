@@ -1,7 +1,10 @@
 use crate::scanner::backend::{Backend, Block, Mask};
 use std::num::NonZeroUsize;
 
-// One bit per input byte, so a u8 can describe eight bytes of input.
+/// Maximum number of input bytes classified in a single scalar block.
+///
+/// Each bit of the underlying `u8` mask represents one input byte, allowing up to eight candidate
+/// positions per block.
 const WIDTH: NonZeroUsize = NonZeroUsize::new(u8::BITS as usize).unwrap();
 
 /// Portable reference backend that examines one byte at a time.
