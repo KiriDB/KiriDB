@@ -15,28 +15,30 @@ pub(in crate::scanner) trait Mask {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::Mask;
+pub(super) struct TestMask(pub(super) u8);
 
-    struct TestMask(u8);
-
-    impl Mask for TestMask {
-        fn first(&self) -> Option<usize> {
-            if self.0 == 0 {
-                return None;
-            }
-
-            Some(self.0.trailing_zeros() as usize)
+#[cfg(test)]
+impl Mask for TestMask {
+    fn first(&self) -> Option<usize> {
+        if self.0 == 0 {
+            return None;
         }
 
-        fn discard_before(&mut self, offset: usize) {
-            if offset >= 8 {
-                self.0 = 0;
-            } else {
-                self.0 &= u8::MAX << offset;
-            }
+        Some(self.0.trailing_zeros() as usize)
+    }
+
+    fn discard_before(&mut self, offset: usize) {
+        if offset >= 8 {
+            self.0 = 0;
+        } else {
+            self.0 &= u8::MAX << offset;
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Mask, TestMask};
 
     #[test]
     fn first_returns_none_for_empty_mask() {
