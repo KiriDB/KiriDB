@@ -16,6 +16,7 @@ pub(in crate::scanner) struct ScalarMask(u8);
 impl Backend for Scalar {
     type Mask = ScalarMask;
 
+    #[inline]
     fn classify(&self, input: &[u8]) -> Block<Self::Mask> {
         let len = input.len().min(self.width().get());
         let mut bits = 0u8;

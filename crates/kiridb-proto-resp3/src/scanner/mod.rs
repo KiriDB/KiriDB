@@ -130,6 +130,7 @@ impl<B: Backend> Candidates<B> {
         }
     }
 
+    #[inline(always)]
     fn first_from(&mut self, input: &[u8], cursor: usize) -> Option<usize> {
         // Drop consumed delimiters and any matches inside a skipped payload.
         //

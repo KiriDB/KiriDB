@@ -40,26 +40,16 @@ pub(in crate::scanner) struct SwarMask(u64);
 impl Backend for Swar {
     type Mask = SwarMask;
 
+    #[inline]
     fn classify(&self, input: &[u8]) -> Block<Self::Mask> {
-        let bytes = match input.first_chunk::<LANES>() {
-            Some(full) => *full,
-
-            None => {
-                // Zero padding matches neither CR nor LF.
-                let mut tail = [0; LANES];
-
-                tail[..input.len()].copy_from_slice(input);
-
-                tail
-            }
+        // Full blocks require a single eight-byte load.
+        // Partial blocks are assembled from smaller integer loads.
+        let word = match input.first_chunk::<LANES>() {
+            Some(bytes) => u64::from_le_bytes(*bytes),
+            None => load_tail(input),
         };
 
-        // Keep the first input byte in the least significant lane regardless of the processor's
-        // native byte order.
-        let word = u64::from_le_bytes(bytes);
-
-        // XOR turns matching bytes into zero bytes. Combine the resulting masks to retain both CR
-        // and LF candidates.
+        // XOR converts matching bytes into zero-valued lanes.
         let bits = zero_bytes(word ^ CR) | zero_bytes(word ^ LF);
 
         Block {
@@ -100,6 +90,39 @@ fn zero_bytes(x: u64) -> u64 {
 
     // Restore the original high bits to distinguish 0x80 from 0x00.
     !(sum | x) & HIGH
+}
+
+/// Loads up to seven bytes into a little-endian integer.
+///
+/// Performs at most one four-byte, one two-byte, and one single-byte load. Unused high lanes remain
+/// zero.
+#[inline]
+fn load_tail(mut input: &[u8]) -> u64 {
+    let mut word = 0u64;
+    let mut shift = 0;
+
+    // Consume the lowest four lanes when available.
+    if let Some((bytes, rest)) = input.split_first_chunk::<4>() {
+        word = u64::from(u32::from_le_bytes(*bytes));
+
+        input = rest;
+        shift = 32;
+    }
+
+    // Append the next two lanes without disturbing existing bytes.
+    if let Some((bytes, rest)) = input.split_first_chunk::<2>() {
+        word |= u64::from(u16::from_le_bytes(*bytes)) << shift;
+
+        input = rest;
+        shift += 16;
+    }
+
+    // Append the final byte, if one remains.
+    if let Some(&byte) = input.first() {
+        word |= u64::from(byte) << shift;
+    }
+
+    word
 }
 
 #[cfg(test)]
