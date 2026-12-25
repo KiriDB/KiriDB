@@ -4,6 +4,7 @@ mod portable;
 
 pub(in crate::scanner) use block::Block;
 pub(in crate::scanner) use mask::Mask;
+pub(in crate::scanner) use portable::scalar::Scalar;
 
 use std::num::NonZeroUsize;
 
@@ -12,9 +13,9 @@ pub(in crate::scanner) trait Backend {
     /// The representation this backend uses for matching byte offsets.
     type Mask: Mask;
 
-    /// Classifies the first `min(input.len(), self.width())` bytes.
+    /// Classifies the first `input.len().min(self.width().get())` bytes.
     ///
-    /// The mask contains exactly the offsets of CR and LF in that prefix.  Offsets are relative to
+    /// The mask contains exactly the offsets of CR and LF in that prefix. Offsets are relative to
     /// the start of `input`.
     ///
     /// Empty input produces a zero-length block with an empty mask.

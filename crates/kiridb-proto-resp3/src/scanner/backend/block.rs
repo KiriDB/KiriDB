@@ -11,15 +11,12 @@ pub(in crate::scanner) struct Block<M: Mask> {
 
 #[cfg(test)]
 mod tests {
-    use crate::scanner::backend::{Block, Mask, mask::TestMask};
+    use crate::scanner::backend::{Backend, Mask, Scalar};
 
     #[test]
     fn partial_block_keeps_its_length_after_discarding_matches() {
         let input = b"$12\r\n";
-        let mut block = Block {
-            mask: TestMask(0b0001_1000),
-            len: input.len(),
-        };
+        let mut block = Scalar.classify(input);
 
         let cr = block.mask.first().unwrap();
         assert_eq!(&input[cr..cr + 2], b"\r\n");
