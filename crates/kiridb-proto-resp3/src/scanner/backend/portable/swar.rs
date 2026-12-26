@@ -1,4 +1,4 @@
-use crate::scanner::backend::{Backend, Block, Mask};
+use crate::scanner::backend::{Backend, Block, Mask, util::load_tail};
 use std::num::NonZeroUsize;
 
 /// Number of independent byte lanes in a single SWAR register.
@@ -90,39 +90,6 @@ fn zero_bytes(x: u64) -> u64 {
 
     // Restore the original high bits to distinguish 0x80 from 0x00.
     !(sum | x) & HIGH
-}
-
-/// Loads up to seven bytes into a little-endian integer.
-///
-/// Performs at most one four-byte, one two-byte, and one single-byte load. Unused high lanes remain
-/// zero.
-#[inline]
-fn load_tail(mut input: &[u8]) -> u64 {
-    let mut word = 0u64;
-    let mut shift = 0;
-
-    // Consume the lowest four lanes when available.
-    if let Some((bytes, rest)) = input.split_first_chunk::<4>() {
-        word = u64::from(u32::from_le_bytes(*bytes));
-
-        input = rest;
-        shift = 32;
-    }
-
-    // Append the next two lanes without disturbing existing bytes.
-    if let Some((bytes, rest)) = input.split_first_chunk::<2>() {
-        word |= u64::from(u16::from_le_bytes(*bytes)) << shift;
-
-        input = rest;
-        shift += 16;
-    }
-
-    // Append the final byte, if one remains.
-    if let Some(&byte) = input.first() {
-        word |= u64::from(byte) << shift;
-    }
-
-    word
 }
 
 #[cfg(test)]

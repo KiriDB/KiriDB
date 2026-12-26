@@ -1,11 +1,23 @@
 mod block;
 mod mask;
 mod portable;
+mod util;
+
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    any(test, feature = "bench-internals")
+))]
+mod x86;
 
 pub(in crate::scanner) use block::Block;
 pub(in crate::scanner) use mask::Mask;
 pub(in crate::scanner) use portable::scalar::Scalar;
 pub(in crate::scanner) use portable::swar::Swar;
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    any(test, feature = "bench-internals")
+))]
+pub(in crate::scanner) use x86::avx2::Avx2;
 
 use std::num::NonZeroUsize;
 
