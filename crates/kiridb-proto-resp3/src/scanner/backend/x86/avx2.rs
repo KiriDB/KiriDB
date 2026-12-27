@@ -42,6 +42,7 @@ pub(in crate::scanner) struct Avx2Mask(u32);
 
 impl Avx2 {
     /// Returns a reusable backend when the host machine supports AVX2.
+    #[inline]
     pub(in crate::scanner) fn new() -> Option<Self> {
         if is_x86_feature_detected!("avx2") {
             Some(Self { _private: () })

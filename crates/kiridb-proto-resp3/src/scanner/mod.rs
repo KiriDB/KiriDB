@@ -6,6 +6,8 @@ mod error;
 
 pub use error::ScanError;
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+use backend::Avx2;
 use backend::{Backend, Block, Mask, Scalar};
 use std::ops::Range;
 
@@ -42,20 +44,23 @@ pub struct Scanner {
     /// Start of the next unconsumed field, even during an incomplete line.
     cursor: usize,
 
-    /// Caches CR and LF positions so successive line reads can reuse the same block.
-    candidates: Candidates<Scalar>,
+    /// Keeps the selected backend and its cached CR and LF positions together.
+    candidates: Selected,
 }
 
 impl Scanner {
-    /// Starts scanning at byte zero.
+    /// Starts scanning at byte zero, selecting AVX2 on supported x86 CPUs and scalar elsewhere.
+    /// The selected backend stays with this scanner for the lifetime of its buffer.
+    #[inline]
     pub fn new() -> Self {
         Self {
             cursor: 0,
-            candidates: Candidates::new(Scalar),
+            candidates: Selected::detect(),
         }
     }
 
     /// Number of bytes consumed, including validated terminators.
+    #[inline]
     pub fn position(&self) -> usize {
         self.cursor
     }
@@ -63,6 +68,7 @@ impl Scanner {
     /// Reads one line, including its type prefix and excluding the trailing CRLF.
     ///
     /// A bare LF or a CR followed by anything other than LF is an error.
+    #[inline]
     pub fn next_line(&mut self, input: &[u8]) -> Result<Option<Range<usize>>, ScanError> {
         let Some(end) = self.candidates.first_from(input, self.cursor) else {
             return Ok(None);
@@ -72,6 +78,7 @@ impl Scanner {
 
     /// Reads exactly `len` payload bytes followed by CRLF. Call this after decoding the bulk length
     /// header. Payload bytes may contain arbitrary CR and LF bytes.
+    #[inline]
     pub fn take_bulk(
         &mut self,
         input: &[u8],
@@ -85,6 +92,7 @@ impl Scanner {
     }
 
     /// Validate against the original buffer so CR and LF can straddle two blocks.
+    #[inline]
     fn finish(&mut self, input: &[u8], end: usize) -> Result<Option<Range<usize>>, ScanError> {
         let next = end.checked_add(2).ok_or(ScanError::LengthOverflow)?;
         match input.get(end..) {
@@ -102,8 +110,42 @@ impl Scanner {
 }
 
 impl Default for Scanner {
+    #[inline]
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Each variant keeps its native mask and a statically specialized search loop.
+enum Selected {
+    /// Portable fallback on every architecture.
+    Scalar(Candidates<Scalar>),
+
+    /// Only constructed with the token returned by a successful AVX2 feature check.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    Avx2(Candidates<Avx2>),
+}
+
+impl Selected {
+    /// Choose once per scanner. A failed feature check never enters AVX2 code.
+    #[inline]
+    fn detect() -> Self {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if let Some(backend) = Avx2::new() {
+            return Self::Avx2(Candidates::new(backend));
+        }
+
+        Self::Scalar(Candidates::new(Scalar))
+    }
+
+    /// Dispatch once for the entire search, including any refills after empty blocks.
+    #[inline]
+    fn first_from(&mut self, input: &[u8], cursor: usize) -> Option<usize> {
+        match self {
+            Self::Scalar(cache) => cache.first_from(input, cursor),
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            Self::Avx2(cache) => cache.first_from(input, cursor),
+        }
     }
 }
 
@@ -162,9 +204,74 @@ impl<B: Backend> Candidates<B> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Backend, Block, Candidates, Scalar, ScanError, Scanner};
+    use super::{Backend, Block, Candidates, Scalar, ScanError, Scanner, Selected, backend::Swar};
     use std::cell::Cell;
     use std::num::NonZeroUsize;
+
+    #[test]
+    fn new_and_default_select_the_supported_backend() {
+        for scanner in [Scanner::new(), Scanner::default()] {
+            assert_eq!(scanner.position(), 0);
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            if is_x86_feature_detected!("avx2") {
+                assert!(matches!(scanner.candidates, Selected::Avx2(_)));
+                continue;
+            }
+            assert!(matches!(scanner.candidates, Selected::Scalar(_)));
+        }
+    }
+
+    #[test]
+    fn runtime_and_portable_searches_agree_across_payload_skips_and_refills() {
+        let mut selected = Selected::detect();
+        // Exercise the fallback on AVX2 hosts too, without overriding CPU detection.
+        let mut scalar = Selected::Scalar(Candidates::new(Scalar));
+        let mut swar = Candidates::new(Swar);
+        let mut input = b"$4\r\n\0\r\n\xff\r\n+".to_vec();
+        input.extend_from_slice(&[b'x'; 4096]);
+        let cr = input.len();
+        input.extend_from_slice(b"\r\n+OK\r\n");
+
+        // The four-byte payload contains CRLF. The next line starts after its trailer at 10.
+        for (cursor, end) in [
+            (0, 10),
+            (10, 31),
+            (10, cr),
+            (10, cr + 1),
+            (10, input.len()),
+            (cr + 2, input.len()),
+            (input.len(), input.len()),
+        ] {
+            let bytes = &input[..end];
+            let expected = (cursor..end).find(|&i| matches!(bytes[i], b'\r' | b'\n'));
+            assert_eq!(scalar.first_from(bytes, cursor), expected);
+            assert_eq!(swar.first_from(bytes, cursor), expected);
+            assert_eq!(selected.first_from(bytes, cursor), expected);
+        }
+    }
+
+    #[test]
+    fn reports_absolute_errors_after_a_fragmented_line_on_each_backend() {
+        let mut input = vec![b'x'; 319];
+        input.extend_from_slice(b"\r\n+bad\r!");
+        for candidates in [
+            Selected::Scalar(Candidates::new(Scalar)),
+            Selected::detect(),
+        ] {
+            let mut scanner = Scanner {
+                cursor: 0,
+                candidates,
+            };
+            assert_eq!(scanner.next_line(&input[..320]), Ok(None));
+            assert_eq!(scanner.position(), 0);
+            assert_eq!(scanner.next_line(&input), Ok(Some(0..319)));
+            assert_eq!(
+                scanner.next_line(&input),
+                Err(ScanError::InvalidTerminator { offset: 326 })
+            );
+            assert_eq!(scanner.position(), 321);
+        }
+    }
 
     #[test]
     fn returns_absolute_ranges_for_empty_and_multiblock_lines() {

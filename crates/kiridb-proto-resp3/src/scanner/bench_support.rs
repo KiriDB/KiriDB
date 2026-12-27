@@ -4,7 +4,7 @@
 //! like the scanner.
 
 use super::{
-    Candidates,
+    Candidates, Selected,
     backend::{Backend, Scalar, Swar},
 };
 
@@ -12,6 +12,13 @@ use super::{
 #[inline]
 fn searcher<B: Backend>(backend: B) -> impl FnMut(&[u8], usize) -> Option<usize> {
     let mut cache = Candidates::new(backend);
+    move |input, cursor| cache.first_from(input, cursor)
+}
+
+/// Use the same runtime-selected cache as the public scanner, without CRLF validation.
+#[inline]
+pub fn selected() -> impl FnMut(&[u8], usize) -> Option<usize> {
+    let mut cache = Selected::detect();
     move |input, cursor| cache.first_from(input, cursor)
 }
 
