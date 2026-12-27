@@ -22,3 +22,24 @@ path = "fuzz_targets/decoder.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fragmented"
+path = "fuzz_targets/fragmented.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pipeline"
+path = "fuzz_targets/pipeline.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "roundtrip"
+path = "fuzz_targets/roundtrip.rs"
+test = false
+doc = false
+bench = false
