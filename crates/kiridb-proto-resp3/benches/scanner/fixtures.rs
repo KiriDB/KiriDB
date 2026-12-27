@@ -3,8 +3,12 @@
 /// Each probe asks for the first CR or LF. Include full blocks, short tails, early matches in a
 /// longer buffer, and no-match paths.
 pub fn probes() -> Vec<(&'static str, Vec<u8>)> {
-    let mut line = vec![b'x'; 62];
-    line.extend_from_slice(b"\r\n");
+    // The length includes CRLF, so CR is always at offset len - 2.
+    let line = |len: usize| {
+        let mut bytes = vec![b'x'; len - 2];
+        bytes.extend_from_slice(b"\r\n");
+        bytes
+    };
 
     vec![
         ("header-4", b"$3\r\n".to_vec()),
@@ -12,7 +16,15 @@ pub fn probes() -> Vec<(&'static str, Vec<u8>)> {
         ("header-8", b"$12345\r\n".to_vec()),
         ("header-9", b"$123456\r\n".to_vec()),
         ("get-22", b"*2\r\n$3\r\nGET\r\n$3\r\nfoo\r\n".to_vec()),
-        ("late-64", line),
+        // Exercise short tails, overlapping 16-byte windows and a complete AVX2 block.
+        ("late-15", line(15)),
+        ("late-16", line(16)),
+        ("late-31", line(31)),
+        ("late-32", line(32)),
+        // With 33 bytes CR is in lane 31. At 34 bytes finding CR requires a refill.
+        ("split-33", line(33)),
+        ("late-34", line(34)),
+        ("late-64", line(64)),
         ("miss-32", vec![b'x'; 32]),
         ("miss-4096", vec![b'x'; 4096]),
     ]
@@ -55,6 +67,11 @@ pub fn requests() -> Vec<(&'static str, Requests)> {
     let mut set = Requests::default();
     set.push(&[b"SET", b"foo", b"a\r\nb\0\xff"]);
 
+    // The four headers and binary key from the scanner cache test fit in exactly 32 bytes.
+    let mut exact = Requests::default();
+    exact.push(&[b"SET", b"\0\r\n\xff", b"val"]);
+    assert_eq!(exact.input.len(), 32);
+
     let mut large = Requests::default();
     large.push(&[b"SET", b"foo", &vec![b'x'; 4096]]);
 
@@ -72,6 +89,7 @@ pub fn requests() -> Vec<(&'static str, Requests)> {
     vec![
         ("get", get),
         ("set-binary", set),
+        ("set-32", exact),
         ("set-4096", large),
         ("mget-64", mget),
         ("get-x128", pipeline),

@@ -1,6 +1,8 @@
 mod fixtures;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+use kiridb_proto_resp3::bench_support::Avx2Factory;
 use kiridb_proto_resp3::bench_support::{scalar, swar};
 use std::hint::black_box;
 
@@ -9,14 +11,24 @@ fn baseline(input: &[u8], cursor: usize) -> Option<usize> {
     memchr::memchr2(b'\r', b'\n', &input[cursor..]).map(|relative| cursor + relative)
 }
 
+/// Independent byte-by-byte reference used only before timing.
+fn reference(input: &[u8], cursor: usize) -> Option<usize> {
+    input[cursor..]
+        .iter()
+        .position(|&byte| matches!(byte, b'\r' | b'\n'))
+        .map(|relative| cursor + relative)
+}
+
 /// Measure one search with a fresh classification cache.
 fn first(c: &mut Criterion) {
     let mut group = c.benchmark_group("first");
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    let avx2 = Avx2Factory::detect();
 
     for (name, data) in fixtures::probes() {
         let input = data.as_slice();
 
-        let expected = input.iter().position(|&b| matches!(b, b'\r' | b'\n'));
+        let expected = reference(input, 0);
 
         // Validate correctness before entering the timed loops.
         assert_eq!(scalar()(input, 0), expected);
@@ -30,6 +42,15 @@ fn first(c: &mut Criterion) {
         group.bench_function(BenchmarkId::new("swar", name), |b| {
             b.iter(|| swar()(black_box(input), 0))
         });
+
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if let Some(factory) = &avx2 {
+            assert_eq!(factory.searcher()(input, 0), expected);
+            group.bench_function(BenchmarkId::new("avx2", name), |b| {
+                // A cache shared across iterations would turn this into a cached lookup.
+                b.iter(|| factory.searcher()(black_box(input), 0))
+            });
+        }
 
         group.bench_function(BenchmarkId::new("memchr2", name), |b| {
             b.iter(|| baseline(black_box(input), 0))
@@ -61,16 +82,32 @@ fn walk(
     cursor
 }
 
+/// Check every absolute header offset with a fresh searcher before timing.
+fn check_headers(
+    input: &[u8],
+    skips: &[usize],
+    mut find: impl FnMut(&[u8], usize) -> Option<usize>,
+) {
+    let end = walk(input, skips, |bytes, cursor| {
+        let found = find(bytes, cursor);
+        assert_eq!(found, reference(bytes, cursor), "header at byte {cursor}");
+        found
+    });
+    assert_eq!(end, input.len());
+}
+
 /// One cache per buffer. Reuse it for every header in that buffer.
 fn headers(c: &mut Criterion) {
     let mut group = c.benchmark_group("headers");
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    let avx2 = Avx2Factory::detect();
 
     for (name, requests) in fixtures::requests() {
         let input = requests.input.as_slice();
         let skips = requests.skips.as_slice();
-        assert_eq!(walk(input, skips, scalar()), input.len());
-        assert_eq!(walk(input, skips, swar()), input.len());
-        assert_eq!(walk(input, skips, baseline), input.len());
+        check_headers(input, skips, scalar());
+        check_headers(input, skips, swar());
+        check_headers(input, skips, baseline);
 
         // Count headers rather than bytes, as a large payload is skipped.
         group.throughput(Throughput::Elements(skips.len() as u64));
@@ -80,6 +117,14 @@ fn headers(c: &mut Criterion) {
         group.bench_function(BenchmarkId::new("swar", name), |b| {
             b.iter(|| walk(black_box(input), black_box(skips), swar()))
         });
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if let Some(factory) = &avx2 {
+            check_headers(input, skips, factory.searcher());
+            group.bench_function(BenchmarkId::new("avx2", name), |b| {
+                // Reuse the cache for every header within this single walk.
+                b.iter(|| walk(black_box(input), black_box(skips), factory.searcher()))
+            });
+        }
         group.bench_function(BenchmarkId::new("memchr2", name), |b| {
             b.iter(|| walk(black_box(input), black_box(skips), baseline))
         });

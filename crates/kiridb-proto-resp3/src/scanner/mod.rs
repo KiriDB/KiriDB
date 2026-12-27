@@ -271,46 +271,152 @@ mod tests {
         }
     }
 
-    /// Count actual classifications to catch redundant work that offset tests can't see.
-    struct CountingScalar(Cell<usize>);
+    /// Track logical bytes classified so redundant work is visible even when offsets are correct.
+    struct CountingBackend<B> {
+        /// The real backend supplies the mask and block length.
+        inner: B,
+        /// Total input bytes covered by returned blocks, excluding padding.
+        bytes: Cell<usize>,
+    }
 
-    impl Backend for CountingScalar {
-        type Mask = <Scalar as Backend>::Mask;
+    impl<B: Backend> Backend for CountingBackend<B> {
+        type Mask = B::Mask;
 
         fn classify(&self, input: &[u8]) -> Block<Self::Mask> {
-            let block = Scalar.classify(input);
-            self.0.set(self.0.get() + block.len);
-
+            let block = self.inner.classify(input);
+            self.bytes.set(self.bytes.get() + block.len);
             block
         }
 
         fn width(&self) -> NonZeroUsize {
-            Scalar.width()
+            self.inner.width()
         }
+    }
+
+    /// Create a fresh cache and byte counter for one append-only buffer.
+    fn counted<B: Backend>(inner: B) -> Candidates<CountingBackend<B>> {
+        Candidates::new(CountingBackend {
+            inner,
+            bytes: Cell::new(0),
+        })
     }
 
     #[test]
     fn reuses_a_block_and_jumps_over_unclassified_payload_bytes() {
         let input = b"*1\r\n$9\r\n123456789\r\n+OK\r\n";
-        let mut candidates = Candidates::new(CountingScalar(Cell::new(0)));
+        let mut candidates = counted(Scalar);
         assert_eq!(candidates.first_from(input, 0), Some(2));
         assert_eq!(candidates.first_from(input, 4), Some(6));
-        assert_eq!(candidates.backend.0.get(), 8);
+        assert_eq!(candidates.backend.bytes.get(), 8);
 
         assert_eq!(candidates.first_from(input, 19), Some(22));
-        assert_eq!(candidates.backend.0.get(), 8 + 5);
+        assert_eq!(candidates.backend.bytes.get(), 8 + 5);
     }
 
     #[test]
     fn growing_an_unfinished_line_classifies_each_byte_once() {
         let input = b"+a line split across many reads\r";
-        let mut candidates = Candidates::new(CountingScalar(Cell::new(0)));
+        let mut candidates = counted(Scalar);
 
         for end in 0..input.len() {
             assert_eq!(candidates.first_from(&input[..end], 0), None);
         }
 
         assert_eq!(candidates.first_from(input, 0), Some(input.len() - 1));
-        assert_eq!(candidates.backend.0.get(), input.len());
+        assert_eq!(candidates.backend.bytes.get(), input.len());
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    mod avx2 {
+        use super::{Candidates, counted};
+        use crate::scanner::backend::Avx2;
+
+        #[test]
+        fn retains_a_cr_at_byte_31_until_the_caller_advances() {
+            let Some(backend) = Avx2::new() else { return };
+            let mut cache = Candidates::new(backend);
+            let mut input = [b'x'; 38];
+            input[0] = b'+';
+            input[31..].copy_from_slice(b"\r\n+OK\r\n");
+
+            // The first read ends on CR. The caller still needs LF to complete the line.
+            assert_eq!(cache.first_from(&input[..32], 0), Some(31));
+            assert_eq!(cache.first_from(&input, 0), Some(31));
+
+            // Once CRLF is validated, the next line starts at 33. Its CR is at 33 + 3.
+            assert_eq!(cache.first_from(&input, 33), Some(36));
+            assert_eq!(cache.first_from(&input, 38), None);
+        }
+
+        #[test]
+        fn reuses_one_block_for_four_headers_and_skips_a_binary_key() {
+            let Some(backend) = Avx2::new() else { return };
+            let mut cache = counted(backend);
+            let input = b"*3\r\n$3\r\nSET\r\n$4\r\n\0\r\n\xff\r\n$3\r\nval\r\n";
+            assert_eq!(input.len(), 32);
+
+            // The key occupies 17..21. Its embedded CRLF at 18..20 is data.
+            // After the key trailer at 21..23, the next header starts at 23.
+            for (cursor, cr) in [(0, 2), (4, 6), (13, 15), (23, 25)] {
+                assert_eq!(cache.first_from(input, cursor), Some(cr), "cursor {cursor}");
+                assert_eq!(cache.backend.bytes.get(), 32);
+            }
+            assert_eq!(cache.first_from(input, input.len()), None);
+        }
+
+        #[test]
+        fn jumps_over_the_uncached_part_of_a_bulk_payload() {
+            let Some(backend) = Avx2::new() else { return };
+            let mut cache = counted(backend);
+            let mut input = b"$64\r\n".to_vec();
+            input.extend_from_slice(&b"\0\r\n\xff".repeat(16));
+            input.extend_from_slice(b"\r\n+OK\r\n");
+
+            assert_eq!(cache.first_from(&input, 0), Some(3));
+            assert_eq!(cache.backend.bytes.get(), 32);
+
+            // Five header bytes, 64 payload bytes and two trailer bytes put +OK at 71.
+            // Only the five bytes of that line should require another classification.
+            assert_eq!(cache.first_from(&input, 71), Some(74));
+            assert_eq!(cache.backend.bytes.get(), 32 + 5);
+        }
+
+        #[test]
+        fn resumes_fragmented_input_without_reclassifying_the_prefix() {
+            let Some(backend) = Avx2::new() else { return };
+            let mut cache = counted(backend);
+            let mut input = [b'x'; 66];
+            input[0] = b'+';
+            input[64..].copy_from_slice(b"\r\n");
+
+            // Keep the line cursor at zero. Repeating 32 simulates a retry without new data.
+            for end in [0, 32, 32, 35, 47, 63, 64] {
+                assert_eq!(cache.first_from(&input[..end], 0), None, "end {end}");
+                assert_eq!(cache.backend.bytes.get(), end);
+            }
+
+            // The cached CR is still the first candidate when LF arrives.
+            assert_eq!(cache.first_from(&input[..65], 0), Some(64));
+            assert_eq!(cache.first_from(&input, 0), Some(64));
+            assert_eq!(cache.backend.bytes.get(), 65);
+        }
+
+        #[test]
+        fn resumes_a_pipelined_array_header_across_a_block_boundary() {
+            let Some(backend) = Avx2::new() else { return };
+            let mut cache = Candidates::new(backend);
+            let input = b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$4\r\n\0\r\n\xff\r\n*1\r\n$4\r\nPING\r\n";
+
+            // The first read contains SET and only the two bytes "*1" of the next header.
+            for (cursor, cr) in [(0, 2), (4, 6), (13, 15), (20, 22)] {
+                assert_eq!(cache.first_from(&input[..32], cursor), Some(cr));
+            }
+            assert_eq!(cache.first_from(&input[..32], 30), None);
+
+            // Continue from the same array header after more bytes arrive.
+            assert_eq!(cache.first_from(input, 30), Some(32));
+            assert_eq!(cache.first_from(input, 34), Some(36));
+            assert_eq!(cache.first_from(input, input.len()), None);
+        }
     }
 }
