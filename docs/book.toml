@@ -2,3 +2,7 @@
 title = "KiriDB Docs"
 authors = ["thilapia"]
 language = "en"
+
+# Rustdoc's help and settings pages link back to the API index.
+[output.html.redirect]
+"/api/index.html" = "../overview.html#rust-api-reference"

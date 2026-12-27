@@ -71,5 +71,6 @@ cargo bench -p kiridb-proto-resp3 --features bench-internals --bench decoder
 
 The differential tests use an independent byte-by-byte parser. They check absolute
 offsets, zero-copy slices, error locations and retries across fragmented reads.
-See the [parser test guide](fuzz/README.md) for the deterministic fixtures and
+See the [parser test guide](https://github.com/KiriDB/KiriDB/blob/master/crates/kiridb-proto-resp3/fuzz/README.md) for
+the deterministic fixtures and
 seven optional `cargo-fuzz` targets.
