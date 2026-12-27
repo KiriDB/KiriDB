@@ -1,0 +1,24 @@
+[package]
+name = "kiridb-proto-resp3-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Keep the harness, its dependencies and its lockfile outside the application workspace.
+[workspace]
+resolver = "3"
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+kiridb-proto-resp3 = { path = "..", features = ["bench-internals"] }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "decoder"
+path = "fuzz_targets/decoder.rs"
+test = false
+doc = false
+bench = false
