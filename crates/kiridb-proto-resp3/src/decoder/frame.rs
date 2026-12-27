@@ -80,3 +80,36 @@ impl fmt::Debug for CommandFrame<'_, '_> {
             .finish()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::CommandDecoder;
+
+    #[test]
+    fn payloads_borrow_input_even_after_reusing_offsets() {
+        let input = b"*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n$3\r\nbar\r\n*1\r\n$4\r\nPING\r\n";
+        let mut decoder = CommandDecoder::new();
+        let set = decoder.decode(input).unwrap().unwrap();
+        assert_eq!(set.command(), b"SET");
+        assert_eq!(set.command().as_ptr(), input[8..].as_ptr());
+        assert_eq!(set.argument_count(), 2);
+        assert_eq!(set.arguments().len(), 2);
+        assert!(set.arguments().eq([b"foo", b"bar"]));
+        assert_eq!(set.argument(usize::MAX), None);
+        assert_eq!(set.offsets(), [8..11, 17..20, 26..29]);
+        assert_eq!(set.wire_range(), 0..31);
+        assert_eq!(set.wire_bytes(), &input[..31]);
+        let key = set.argument(0).unwrap();
+
+        let ping = decoder.decode(input).unwrap().unwrap();
+        assert_eq!(ping.command(), b"PING");
+        assert_eq!(ping.offsets().len(), 1);
+        assert_eq!(ping.offsets()[0], 39..43);
+        assert_eq!(ping.wire_range(), 31..45);
+        assert_eq!(ping.wire_bytes(), &input[31..]);
+        assert_eq!(ping.arguments().next(), None);
+        assert_eq!(ping.argument(0), None);
+        assert_eq!(key, b"foo");
+        assert_eq!(key.as_ptr(), input[17..].as_ptr());
+    }
+}

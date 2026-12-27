@@ -302,3 +302,156 @@ impl CommandDecoder {
         length::parse(&input[offset + 1..line.end], offset + 1).map(Some)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Binary payloads include embedded terminators and a zero-length final argument.
+    const REQUEST: &[u8] = b"*3\r\n$3\r\nSET\r\n$4\r\n\0\r\n\xff\r\n$0\r\n\r\n";
+
+    #[test]
+    fn resumes_at_every_split_without_committing_an_incomplete_command() {
+        for split in 0..REQUEST.len() {
+            let mut decoder = CommandDecoder::default();
+            for _ in 0..2 {
+                assert!(decoder.decode(&REQUEST[..split]).unwrap().is_none());
+                assert_eq!(decoder.position(), 0);
+            }
+
+            let frame = decoder.decode(REQUEST).unwrap().unwrap();
+            assert_eq!(frame.command(), b"SET");
+            assert!(frame.arguments().eq([b"\0\r\n\xff".as_slice(), b""]));
+            assert_eq!(frame.wire_bytes(), REQUEST);
+            assert_eq!(decoder.position(), REQUEST.len());
+            assert!(decoder.decode(REQUEST).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn appends_one_byte_at_a_time_even_if_the_allocation_moves() {
+        let mut decoder = CommandDecoder::new();
+        let mut bytes = Vec::new();
+        for &byte in &REQUEST[..REQUEST.len() - 1] {
+            bytes.push(byte);
+            assert!(decoder.decode(&bytes).unwrap().is_none());
+        }
+
+        let replacement = REQUEST.to_vec();
+        let frame = decoder.decode(&replacement).unwrap().unwrap();
+        assert_eq!(frame.command().as_ptr(), replacement[8..].as_ptr());
+        assert_eq!(frame.argument(1).unwrap(), b"");
+    }
+
+    #[test]
+    fn compacting_a_pipeline_preserves_the_unfinished_command() {
+        let mut decoder = CommandDecoder::new();
+        let bytes = REQUEST.repeat(2);
+        let end = REQUEST.len() + 18;
+        decoder.decode(&bytes[..end]).unwrap().unwrap();
+        assert!(decoder.decode(&bytes[..end]).unwrap().is_none());
+
+        let consumed = decoder.position();
+        assert_eq!(consumed, REQUEST.len());
+
+        let capacity = decoder.capacity();
+        decoder.reset();
+        assert_eq!(decoder.capacity(), capacity);
+        assert_eq!(decoder.position(), 0);
+        assert!(decoder.decode(&bytes[consumed..end]).unwrap().is_none());
+
+        let frame = decoder.decode(&bytes[consumed..]).unwrap().unwrap();
+        assert_eq!(frame.wire_range(), 0..REQUEST.len());
+        assert_eq!(frame.argument(0).unwrap(), b"\0\r\n\xff");
+    }
+
+    #[test]
+    fn caller_storage_survives_reset_and_can_be_trimmed_between_reads() {
+        let mut offsets = Vec::with_capacity(128);
+        offsets.push(0..10);
+        let mut decoder = CommandDecoder::with_storage(offsets, DecodeLimits::default());
+        assert!(decoder.decode(&REQUEST[..13]).unwrap().is_none());
+        assert!(decoder.capacity() >= 128);
+        decoder.shrink_to(0);
+
+        let frame = decoder.decode(REQUEST).unwrap().unwrap();
+        assert_eq!(frame.command(), b"SET");
+        assert_eq!(frame.argument_count(), 2);
+        decoder.shrink_to(0);
+        assert_eq!(decoder.capacity(), 0);
+    }
+
+    #[test]
+    fn reports_invalid_types_lengths_and_terminators_at_absolute_offsets() {
+        use DecodeError::*;
+        let cases: &[(&[u8], DecodeError)] = &[
+            (
+                b"+OK\r\n",
+                UnexpectedType {
+                    offset: 0,
+                    expected: b'*',
+                    found: b'+',
+                },
+            ),
+            (b"*0\r\n", EmptyArray { offset: 0 }),
+            (b"*\r\n", InvalidLength { offset: 1 }),
+            (b"*-1\r\n", InvalidLength { offset: 1 }),
+            (
+                b"*1\r\n*1\r\n",
+                UnexpectedType {
+                    offset: 4,
+                    expected: b'$',
+                    found: b'*',
+                },
+            ),
+            (b"*1\r\n$-1\r\n", InvalidLength { offset: 5 }),
+            (b"*1\r\n$?\r\n", InvalidLength { offset: 5 }),
+            (b"*1\r\n$1x\r\n", InvalidLength { offset: 6 }),
+            (b"*1\n", Scan(ScanError::InvalidTerminator { offset: 2 })),
+            (
+                b"*1\r\n$1\r\na\r!",
+                Scan(ScanError::InvalidTerminator { offset: 10 }),
+            ),
+        ];
+        for &(input, error) in cases {
+            let mut decoder = CommandDecoder::new();
+            assert_eq!(decoder.decode(input).unwrap_err(), error);
+            assert_eq!(decoder.position(), 0);
+            assert_eq!(decoder.decode(input).unwrap_err(), error);
+            decoder.reset();
+            assert!(decoder.decode(REQUEST).unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn mixed_header_widths_preserve_offsets_and_validate_the_short_trailer() {
+        let wire = b"*03\r\n$3\r\nSET\r\n$10\r\n0123456789\r\n$1\r\nx\r\n";
+        let mut decoder = CommandDecoder::new();
+        let frame = decoder.decode(wire).unwrap().unwrap();
+        assert_eq!(frame.command(), b"SET");
+        assert_eq!(frame.argument(0).unwrap(), b"0123456789");
+        assert_eq!(frame.argument(1).unwrap(), b"x");
+        assert_eq!(frame.wire_range(), 0..wire.len());
+
+        decoder.reset();
+        assert_eq!(
+            decoder.decode(b"*1\r\n$3\r!").unwrap_err(),
+            DecodeError::Scan(ScanError::InvalidTerminator { offset: 7 })
+        );
+    }
+
+    #[test]
+    fn errors_in_a_later_command_preserve_the_completed_prefix() {
+        let mut input = REQUEST.to_vec();
+        input.extend_from_slice(b"*1\r\n$3\r\nGET!");
+        let mut decoder = CommandDecoder::new();
+        decoder.decode(&input).unwrap().unwrap();
+        assert_eq!(
+            decoder.decode(&input).unwrap_err(),
+            DecodeError::Scan(ScanError::InvalidTerminator {
+                offset: input.len() - 1
+            })
+        );
+        assert_eq!(decoder.position(), REQUEST.len());
+    }
+}
