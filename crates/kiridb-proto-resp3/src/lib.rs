@@ -1,7 +1,9 @@
 #![doc = include_str!("../README.md")]
 
+mod decoder;
 mod scanner;
 
+pub use decoder::{DecodeError, DecodeLimits};
 pub use scanner::{ScanError, Scanner};
 
 /// Access to individual scanner backends for external benchmarks.
