@@ -3,7 +3,7 @@
 mod decoder;
 mod scanner;
 
-pub use decoder::{DecodeError, DecodeLimits};
+pub use decoder::{CommandDecoder, CommandFrame, DecodeError, DecodeLimits};
 pub use scanner::{ScanError, Scanner};
 
 /// Access to individual scanner backends for external benchmarks.
