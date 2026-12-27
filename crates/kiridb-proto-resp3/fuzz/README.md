@@ -30,11 +30,15 @@ and 4 KiB per field. These bounds apply only to test generation. The standalone
 Cargo workspace keeps the generators and runner out of the application build.
 Its lockfile also records the version of `arbitrary` used to interpret the fixtures.
 
-## Optional runs
+## CI and local runs
 
-The GitHub Actions workflow **RESP3 parser checks** is manual. It limits each
-target to 10,000 iterations or 30 seconds, whichever comes first. For a local
-run of one target, install the runner once and choose a target from the table.
+The **CI** workflow runs every registered target on each push to `master`,
+including merges. You can also run it manually on `master`. Pull requests
+compile and lint the targets and run the deterministic fixture tests.
+
+Each target runs for up to 10,000 iterations or 30 seconds, whichever comes
+first. GitHub Actions retains failing inputs for seven days. For a local run,
+install the runner once and choose a target from the table.
 
 ```sh
 rustup toolchain install nightly --profile minimal

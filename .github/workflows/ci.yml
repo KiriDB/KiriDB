@@ -1,0 +1,176 @@
+name: CI
+
+on:
+  push:
+    # A merge into master already generates a push. Exclude tags.
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  FUZZ_MANIFEST: crates/kiridb-proto-resp3/fuzz/Cargo.toml
+
+jobs:
+  format:
+    name: Formatting
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --component rustfmt
+      - name: Check Rust formatting
+        run: |
+          cargo +stable fmt --all --check
+          cargo +stable fmt --manifest-path "$FUZZ_MANIFEST" --check
+
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --component clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            crates/kiridb-proto-resp3/fuzz
+      - name: Lint all targets, including benchmarks and fuzz targets
+        run: |
+          cargo +stable clippy --workspace --locked --all-targets --all-features -- -D warnings
+          cargo +stable clippy --manifest-path "$FUZZ_MANIFEST" --locked --all-targets -- -D warnings
+
+  test:
+    name: Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            crates/kiridb-proto-resp3/fuzz
+      - name: Run unit, integration and documentation tests
+        run: cargo +stable test --workspace --locked --all-features
+      - name: Check the structured input fixtures
+        run: cargo +stable test --manifest-path "$FUZZ_MANIFEST" --locked --lib
+
+  docs:
+    name: Build documentation
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pages: read
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@v2
+      - name: Install mdBook
+        run: cargo +stable install mdbook --version 0.5.4 --locked
+      - name: Test the book's Rust examples
+        run: |
+          cargo +stable build --workspace --locked
+          mdbook test docs -L "$GITHUB_WORKSPACE/target/debug"
+      - name: Read the Pages site path
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        id: pages
+        uses: actions/configure-pages@v6
+      - name: Build the book and Rust API reference
+        env:
+          # mdBook needs the site root when rendering a 404 for a nested URL.
+          MDBOOK_OUTPUT__HTML__SITE_URL: ${{ steps.pages.outputs.base_path }}/
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          mdbook build docs
+          cargo +stable doc --workspace --locked --no-deps
+          cp -R target/doc/. docs/book/api/
+          test -s docs/book/index.html
+          test -s docs/book/api/index.html
+          test -s docs/book/api/kiridb_config/index.html
+          test -s docs/book/api/kiridb_proto_resp3/index.html
+          test -s docs/book/api/kiridb_proto_resp3/struct.CommandDecoder.html
+      - name: Package the Pages site
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: docs/book
+
+  fuzz:
+    name: RESP3 fuzzing
+    # Run independently so every master push exercises the parser, even if another check fails.
+    if: github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: crates/kiridb-proto-resp3
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install nightly --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/kiridb-proto-resp3/fuzz
+          key: nightly
+      - name: Install cargo-fuzz
+        run: cargo +nightly install cargo-fuzz --version 0.13.2 --locked
+      - name: Run every registered target
+        shell: bash
+        run: |
+          targets=$(cargo +nightly fuzz list)
+          test -n "$targets"
+          result=0
+          while IFS= read -r target; do
+            echo "::group::$target"
+            if ! cargo +nightly fuzz run "$target" -- -runs=10000 -max_len=4096 -max_total_time=30 -timeout=10; then
+              echo "::error::RESP3 target $target failed"
+              result=1
+            fi
+            echo "::endgroup::"
+          done <<< "$targets"
+          exit "$result"
+      - name: Save failing inputs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: resp3-failures-${{ github.run_attempt }}
+          path: crates/kiridb-proto-resp3/fuzz/artifacts/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  deploy:
+    name: Publish GitHub Pages
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    needs: [format, clippy, test, docs, fuzz]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    # Serialize deployments only. Never cancel another push's tests or fuzzing.
+    concurrency:
+      group: github-pages
+      cancel-in-progress: false
+    steps:
+      - name: Check whether this commit is still the tip of master
+        id: branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/master" --jq .object.sha)
+          echo "sha=$latest" >> "$GITHUB_OUTPUT"
+      - name: Deploy the site
+        if: steps.branch.outputs.sha == github.sha
+        id: deployment
+        uses: actions/deploy-pages@v5
