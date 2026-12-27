@@ -45,6 +45,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "scanner"
+path = "fuzz_targets/scanner.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "stateful"
 path = "fuzz_targets/stateful.rs"
 test = false
