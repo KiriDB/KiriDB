@@ -38,6 +38,20 @@ doc = false
 bench = false
 
 [[bin]]
+name = "limits"
+path = "fuzz_targets/limits.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stateful"
+path = "fuzz_targets/stateful.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "roundtrip"
 path = "fuzz_targets/roundtrip.rs"
 test = false
