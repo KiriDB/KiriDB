@@ -4,9 +4,41 @@
 //! like the scanner.
 
 use super::{
-    Candidates, Selected,
+    Candidates, Scanner, Selected,
     backend::{Backend, Scalar, Swar},
 };
+use crate::{CommandDecoder, CommandFrame, DecodeError, ScanError};
+
+/// Force a scanner lookup even for headers with one-digit lengths.
+#[inline]
+pub fn decode_scanning<'input, 'frame>(
+    decoder: &'frame mut CommandDecoder,
+    input: &'input [u8],
+) -> Result<Option<CommandFrame<'input, 'frame>>, DecodeError> {
+    decoder.decode_with::<false>(input, Scanner::next_line)
+}
+
+/// Benchmark a suffix-relative CR/LF search with the production decoder and trailer checks.
+///
+/// Use a dedicated decoder per search implementation so cached candidates never cross runs.
+#[inline]
+pub fn decode_with_search<'input, 'frame, const DIRECT: bool>(
+    decoder: &'frame mut CommandDecoder,
+    input: &'input [u8],
+    mut find: impl FnMut(&[u8]) -> Option<usize>,
+) -> Result<Option<CommandFrame<'input, 'frame>>, DecodeError> {
+    decoder.decode_with::<DIRECT>(input, |scanner, bytes| {
+        let start = scanner.position();
+        let Some(relative) = find(&bytes[start..]) else {
+            return Ok(None);
+        };
+        let end = start
+            .checked_add(relative)
+            .ok_or(ScanError::LengthOverflow)?;
+
+        scanner.finish(bytes, end)
+    })
+}
 
 /// Give each buffer its own cache, specialized for the selected backend.
 #[inline]

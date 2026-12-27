@@ -12,6 +12,11 @@ name = "scanner"
 harness = false
 required-features = ["bench-internals"]
 
+[[bench]]
+name = "decoder"
+harness = false
+required-features = ["bench-internals"]
+
 [features]
 bench-internals = []
 
