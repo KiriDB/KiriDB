@@ -25,7 +25,11 @@ pub fn probes() -> Vec<(&'static str, Vec<u8>)> {
         ("split-33", line(33)),
         ("late-34", line(34)),
         ("late-64", line(64)),
+        // Exercise long runs of empty blocks ending in a full block or a short tail.
+        ("late-4096", line(4096)),
+        ("late-4099", line(4099)),
         ("miss-32", vec![b'x'; 32]),
+        ("miss-128", vec![b'x'; 128]),
         ("miss-4096", vec![b'x'; 4096]),
     ]
 }

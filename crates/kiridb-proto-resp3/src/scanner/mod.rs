@@ -151,8 +151,11 @@ impl<B: Backend> Candidates<B> {
                 return None;
             }
 
-            self.base = next;
-            self.block = self.backend.classify(&input[next..]);
+            // The backend may skip empty blocks. Rebase its result to the original buffer so
+            // both cached matches and the next refill stay correct across appends.
+            let (skipped, block) = self.backend.scan_block(&input[next..]);
+            self.base = next + skipped;
+            self.block = block;
         }
     }
 }
@@ -275,7 +278,7 @@ mod tests {
     struct CountingBackend<B> {
         /// The real backend supplies the mask and block length.
         inner: B,
-        /// Total input bytes covered by returned blocks, excluding padding.
+        /// Total input bytes skipped or classified, excluding padding.
         bytes: Cell<usize>,
     }
 
@@ -286,6 +289,13 @@ mod tests {
             let block = self.inner.classify(input);
             self.bytes.set(self.bytes.get() + block.len);
             block
+        }
+
+        fn scan_block(&self, input: &[u8]) -> (usize, Block<Self::Mask>) {
+            // Exercise the wrapped backend's optimized search and count only logical progress.
+            let (skipped, block) = self.inner.scan_block(input);
+            self.bytes.set(self.bytes.get() + skipped + block.len);
+            (skipped, block)
         }
 
         fn width(&self) -> NonZeroUsize {
@@ -399,6 +409,28 @@ mod tests {
             assert_eq!(cache.first_from(&input[..65], 0), Some(64));
             assert_eq!(cache.first_from(&input, 0), Some(64));
             assert_eq!(cache.backend.bytes.get(), 65);
+        }
+
+        #[test]
+        fn resumes_after_a_long_miss_and_reuses_the_first_matching_block() {
+            let Some(backend) = Avx2::new() else { return };
+            let mut cache = counted(backend);
+            let mut input = vec![b'x'; 4099];
+
+            // Retrying the same partial line must not search the empty prefix again.
+            for _ in 0..2 {
+                assert_eq!(cache.first_from(&input, 0), None);
+                assert_eq!(cache.backend.bytes.get(), input.len());
+            }
+
+            // A second run of empty blocks ends in a short tail containing both headers.
+            input.extend_from_slice(&[b'x'; 256]);
+            let cr = input.len();
+            input.extend_from_slice(b"\r\n+OK\r\n");
+            assert_eq!(cache.first_from(&input, 0), Some(cr));
+            assert_eq!(cache.backend.bytes.get(), input.len());
+            assert_eq!(cache.first_from(&input, cr + 2), Some(cr + 5));
+            assert_eq!(cache.backend.bytes.get(), input.len());
         }
 
         #[test]
